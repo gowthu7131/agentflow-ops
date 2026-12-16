@@ -78,14 +78,17 @@ ASGI_APPLICATION = "config.asgi.application"
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 if DATABASE_URL:
-    DATABASES = {
-        "default": dj_database_url.parse(
-            DATABASE_URL,
-            conn_max_age=600,
-            ssl_require=os.getenv("DB_SSL_REQUIRE", "False").lower()
-            in ("1", "true", "yes"),
-        )
-    }
+    db_config = dj_database_url.parse(
+        DATABASE_URL,
+        conn_max_age=60,
+        ssl_require=os.getenv("DB_SSL_REQUIRE", "False").lower()
+        in ("1", "true", "yes"),
+    )
+    if "postgresql" in str(db_config.get("ENGINE", "")):
+        db_options = dict(db_config.get("OPTIONS") or {})
+        db_options.setdefault("connect_timeout", 10)
+        db_config["OPTIONS"] = db_options
+    DATABASES = {"default": db_config}
 else:
     DATABASES = {
         "default": {
@@ -128,6 +131,7 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.IsAuthenticated",
     ),
+    "EXCEPTION_HANDLER": "config.exceptions.api_exception_handler",
 }
 
 SIMPLE_JWT = {
@@ -137,13 +141,33 @@ SIMPLE_JWT = {
 }
 
 def _parse_csv_env(name: str) -> list[str]:
-    return [item.strip() for item in os.getenv(name, "").split(",") if item.strip()]
+    return [
+        item.strip().rstrip("/")
+        for item in os.getenv(name, "").split(",")
+        if item.strip()
+    ]
+
+
+def _normalize_redis_url(url: str) -> str:
+    cleaned = url.strip()
+    if not cleaned or not cleaned.startswith("rediss://"):
+        return cleaned
+    if "ssl_cert_reqs=" in cleaned:
+        return cleaned
+    cert_reqs = os.getenv("REDIS_SSL_CERT_REQS", "CERT_REQUIRED").strip() or "CERT_REQUIRED"
+    separator = "&" if "?" in cleaned else "?"
+    return f"{cleaned}{separator}ssl_cert_reqs={cert_reqs}"
 
 
 CORS_ALLOWED_ORIGINS = _parse_csv_env("CORS_ALLOWED_ORIGINS")
+if "https://agentflow-ops.pages.dev" not in CORS_ALLOWED_ORIGINS:
+    CORS_ALLOWED_ORIGINS.append("https://agentflow-ops.pages.dev")
+
 CSRF_TRUSTED_ORIGINS = _parse_csv_env("CSRF_TRUSTED_ORIGINS") or list(
     CORS_ALLOWED_ORIGINS
 )
+if "https://agentflow-ops.pages.dev" not in CSRF_TRUSTED_ORIGINS:
+    CSRF_TRUSTED_ORIGINS.append("https://agentflow-ops.pages.dev")
 
 if DEBUG:
     for dev_origin in ("http://localhost:5173", "http://127.0.0.1:5173"):
@@ -153,12 +177,36 @@ if DEBUG:
             CSRF_TRUSTED_ORIGINS.append(dev_origin)
 
 # Celery / Redis
-REDIS_URL = os.getenv("REDIS_URL", "").strip()
-CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", REDIS_URL or "memory://")
-CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", REDIS_URL or "cache+memory://")
-CELERY_TASK_ALWAYS_EAGER = not bool(REDIS_URL)
+REDIS_URL = _normalize_redis_url(os.getenv("REDIS_URL", ""))
+CELERY_BROKER_URL = (
+    _normalize_redis_url(os.getenv("CELERY_BROKER_URL", ""))
+    or REDIS_URL
+    or "memory://"
+)
+CELERY_RESULT_BACKEND = (
+    _normalize_redis_url(os.getenv("CELERY_RESULT_BACKEND", ""))
+    or REDIS_URL
+    or "cache+memory://"
+)
+_eager_env = os.getenv("CELERY_TASK_ALWAYS_EAGER", "").strip().lower()
+_worker_enabled = os.getenv("CELERY_WORKER_ENABLED", "False").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+if _eager_env in ("1", "true", "yes"):
+    CELERY_TASK_ALWAYS_EAGER = True
+elif _eager_env in ("0", "false", "no"):
+    CELERY_TASK_ALWAYS_EAGER = False
+else:
+    CELERY_TASK_ALWAYS_EAGER = not _worker_enabled
 CELERY_TASK_EAGER_PROPAGATES = True
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = False
+CELERY_BROKER_TRANSPORT_OPTIONS = {
+    "socket_timeout": 5,
+    "socket_connect_timeout": 5,
+}
 
 # Google AI Studio / Gemini
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"

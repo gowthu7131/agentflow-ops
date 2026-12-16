@@ -329,3 +329,121 @@ class GovernanceAPITests(TestCase):
             ).count(),
             1,
         )
+
+    @patch("agents.engine.genai.Client")
+    def test_model_fallback_and_missing_key_simulation_no_500(
+        self,
+        mock_client_cls: MagicMock,
+    ) -> None:
+        from config.settings import CORS_ALLOWED_ORIGINS, _normalize_redis_url
+
+        self.assertIn("https://agentflow-ops.pages.dev", CORS_ALLOWED_ORIGINS)
+        self.assertEqual(
+            _normalize_redis_url("rediss://default:pwd@upstash.io:6379/0"),
+            "rediss://default:pwd@upstash.io:6379/0?ssl_cert_reqs=CERT_REQUIRED",
+        )
+
+        # Register and seed tools for this user
+        reg_resp = self.client.post(
+            "/api/auth/register/",
+            {
+                "username": "fallback_ops",
+                "email": "fallback@agentflow.dev",
+                "password": "securepassword123",
+            },
+            format="json",
+        )
+        self.assertEqual(reg_resp.status_code, status.HTTP_201_CREATED)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {reg_resp.data['access']}")
+
+        self.client.post(
+            "/api/tools/",
+            {
+                "name": "query_production_logs",
+                "description": "Query production service logs",
+                "endpoint_url": "https://mcp.agentflow.internal/logs",
+                "json_schema": {
+                    "type": "object",
+                    "properties": {"service": {"type": "string"}},
+                    "required": ["service"],
+                },
+                "risk_level": "LOW",
+                "is_active": True,
+            },
+            format="json",
+        )
+        self.client.post(
+            "/api/tools/",
+            {
+                "name": "deploy_hotfix_pr",
+                "description": "Deploy hotfix PR to production",
+                "endpoint_url": "https://mcp.agentflow.internal/deploy",
+                "json_schema": {
+                    "type": "object",
+                    "properties": {"pr_number": {"type": "integer"}},
+                    "required": ["pr_number"],
+                },
+                "risk_level": "HIGH",
+                "is_active": True,
+            },
+            format="json",
+        )
+
+        # Case A: Primary model errors out -> falls back to gemini-2.5-flash and succeeds
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        mock_client.models.generate_content.side_effect = [
+            RuntimeError("404 model gemini-3.5-flash-lite not found"),
+            make_gemini_response(
+                text="Completed audit via fallback model.",
+                function_calls=[],
+                total_tokens=95,
+            ),
+        ]
+        with self.settings(GEMINI_API_KEY="test-key", GEMINI_MODEL="gemini-3.5-flash-lite"):
+            run_resp = self.client.post(
+                "/api/runs/",
+                {"goal": "Summarize cluster status"},
+                format="json",
+            )
+        self.assertEqual(run_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(run_resp.data["status"], "COMPLETED")
+        self.assertIn("Completed audit via fallback model.", run_resp.data["final_output"])
+
+        # Case B: Missing GEMINI_API_KEY + HIGH risk goal -> simulation pauses cleanly at APPROVAL_GATE
+        with self.settings(GEMINI_API_KEY=""):
+            high_resp = self.client.post(
+                "/api/runs/",
+                {"goal": "Deploy hotfix PR #482 to production"},
+                format="json",
+            )
+        self.assertEqual(high_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(high_resp.data["status"], "AWAITING_APPROVAL")
+
+        # Case C: Approve via API under missing GEMINI_API_KEY -> completes cleanly
+        run_id = high_resp.data["id"]
+        with self.settings(GEMINI_API_KEY=""):
+            approve_resp = self.client.post(f"/api/runs/{run_id}/approve/", format="json")
+        self.assertEqual(approve_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(approve_resp.data["status"], "COMPLETED")
+
+        # Case D: /execute/ alias when Celery broker fails -> falls back in-process without 500
+        with (
+            self.settings(GEMINI_API_KEY="", CELERY_TASK_ALWAYS_EAGER=False),
+            patch(
+                "agents.views.execute_agent_step_task.delay",
+                side_effect=ValueError("rediss:// URL must have parameter ssl_cert_reqs"),
+            ),
+        ):
+            low_resp = self.client.post(
+                "/api/runs/",
+                {"goal": "Query production logs for checkout-api"},
+                format="json",
+            )
+            self.assertEqual(low_resp.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(low_resp.data["status"], "COMPLETED")
+            exec_resp = self.client.post(
+                f"/api/runs/{low_resp.data['id']}/execute/",
+                format="json",
+            )
+            self.assertEqual(exec_resp.status_code, status.HTTP_200_OK)
